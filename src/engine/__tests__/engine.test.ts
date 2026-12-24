@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { generatePuzzle } from '../generator';
 import { createEmptyMarks, evaluateBoard } from '../rules';
-import { countSolutions, findSolutions } from '../solver';
+import { analyzeLogicTier, countSolutions, findSolutions } from '../solver';
 import { DIFFICULTY_CONFIGS } from '../types';
 import type { Difficulty } from '../types';
 
@@ -207,6 +207,79 @@ describe('solver', () => {
     expect(res.solutions).toHaveLength(2);
     expect(countSolutions(multi4, 2)).toBe(2);
   });
+
+  it('solves unique4 purely deductively', () => {
+    const unique4 = [
+      [0, 0, 2, 2],
+      [1, 0, 2, 2],
+      [1, 1, 3, 3],
+      [1, 3, 3, 3],
+    ];
+    const analysis = analyzeLogicTier(unique4);
+    expect(analysis.solvable).toBe(true);
+    expect(analysis.maxTier).toBeGreaterThanOrEqual(1);
+  });
+
+  it('reports solvable false and maxTier 0 on stalled or guess-required boards', () => {
+    const multi4 = [
+      [0, 0, 1, 1],
+      [0, 0, 1, 1],
+      [2, 2, 3, 3],
+      [2, 2, 3, 3],
+    ];
+    const multiAnalysis = analyzeLogicTier(multi4);
+    expect(multiAnalysis.solvable).toBe(false);
+    expect(multiAnalysis.maxTier).toBe(0);
+
+    // Unique-solution 6x6 board that cannot be completed without guessing under Tiers 1..4.
+    const guessRequired6 = [
+      [0, 0, 0, 0, 0, 2],
+      [0, 0, 1, 0, 2, 2],
+      [3, 3, 1, 0, 2, 2],
+      [3, 3, 1, 4, 2, 2],
+      [5, 1, 1, 4, 4, 2],
+      [5, 1, 1, 1, 4, 2],
+    ];
+    const uniqueCheck = findSolutions(guessRequired6, 2);
+    expect(uniqueCheck.truncated).toBe(false);
+    expect(uniqueCheck.solutions).toHaveLength(1);
+
+    const guessAnalysis = analyzeLogicTier(guessRequired6);
+    expect(guessAnalysis.solvable).toBe(false);
+    expect(guessAnalysis.maxTier).toBe(0);
+  });
+
+  it('is invariant under arbitrary permutations of region color IDs', () => {
+    const board = [
+      [0, 0, 0, 0, 0, 2],
+      [0, 0, 1, 0, 2, 2],
+      [3, 3, 1, 0, 2, 2],
+      [3, 3, 1, 4, 2, 2],
+      [5, 1, 1, 4, 4, 2],
+      [5, 1, 1, 1, 4, 2],
+    ];
+    const solvableBoard = [
+      [5, 5, 5, 5, 5, 0],
+      [2, 2, 5, 5, 0, 0],
+      [5, 2, 5, 1, 1, 1],
+      [5, 5, 5, 1, 1, 1],
+      [5, 3, 5, 5, 4, 1],
+      [3, 3, 5, 4, 4, 1],
+    ];
+    const perms = [
+      [5, 3, 1, 4, 0, 2],
+      [2, 4, 0, 5, 1, 3],
+      [3, 0, 5, 2, 4, 1],
+    ];
+
+    for (const candidate of [board, solvableBoard]) {
+      const base = analyzeLogicTier(candidate);
+      for (const perm of perms) {
+        const permuted = candidate.map((row) => row.map((reg) => perm[reg]));
+        expect(analyzeLogicTier(permuted)).toEqual(base);
+      }
+    }
+  });
 });
 
 describe('generatePuzzle stress tests', () => {
@@ -261,6 +334,15 @@ describe('generatePuzzle stress tests', () => {
           expect(uniqueCheck.truncated).toBe(false);
           expect(uniqueCheck.solutions).toHaveLength(1);
           expect(uniqueCheck.solutions[0]).toEqual(puzzle.solution);
+
+          const logic = analyzeLogicTier(puzzle.regions);
+          expect(logic.solvable).toBe(true);
+          expect(puzzle.logicTier).toBe(logic.maxTier);
+
+          if (difficulty === 'facil') {
+            expect(analyzeLogicTier(puzzle.regions, 1).solvable).toBe(true);
+            expect(logic.maxTier).toBe(1);
+          }
         }
 
         const avg = Math.round(timings.reduce((a, b) => a + b, 0) / timings.length);

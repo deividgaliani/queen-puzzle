@@ -1,4 +1,5 @@
-import { analyzeLogicTier, findSolutions } from './solver';
+import { analyzeDeductiveState, findSolutions } from './solver';
+import type { DeductiveReport } from './solver';
 import { DIFFICULTY_CONFIGS } from './types';
 import type { Difficulty, Puzzle } from './types';
 
@@ -400,7 +401,87 @@ function makePuzzleId(difficulty: Difficulty): string {
 }
 
 /**
- * Generates a guaranteed unique-solution puzzle calibrated for the requested
+ * Adjusts boundary cells on a unique-solution board to eliminate stall points
+ * while preserving uniqueness, 4-connectivity, and minimum region size.
+ */
+function repairToLogicallySolvable(
+  regions: number[][],
+  sol: number[],
+  minRegionSize: number,
+  targetMaxTier: number
+): DeductiveReport {
+  const n = regions.length;
+  let cur = analyzeDeductiveState(regions, targetMaxTier);
+  if (cur.solvable) return cur;
+
+  for (let step = 0; step < 25; step++) {
+    const cands: Array<{ r: number; c: number; oldReg: number; nbs: number[] }> = [];
+    for (let r = 0; r < n; r++) {
+      for (let c = 0; c < n; c++) {
+        if (sol[r] === c) continue;
+        if (!cur.possible[r * n + c]) continue;
+        const oldReg = regions[r][c];
+        const nbs: number[] = [];
+        for (const [dr, dc] of ORTHO_DIRS) {
+          const nr = r + dr;
+          const nc = c + dc;
+          if (nr >= 0 && nr < n && nc >= 0 && nc < n && regions[nr][nc] !== oldReg) {
+            const nbReg = regions[nr][nc];
+            if (!nbs.includes(nbReg)) nbs.push(nbReg);
+          }
+        }
+        if (nbs.length > 0) {
+          cands.push({ r, c, oldReg, nbs });
+        }
+      }
+    }
+
+    if (cands.length === 0) break;
+    shuffle(cands);
+    cands.sort((a, b) => {
+      const aPlaced = a.nbs.some((g) => cur.placedReg[g] === 1) ? 1 : 0;
+      const bPlaced = b.nbs.some((g) => cur.placedReg[g] === 1) ? 1 : 0;
+      return bPlaced - aPlaced;
+    });
+
+    let improved = false;
+    let checks = 0;
+    for (const { r, c, oldReg, nbs } of cands) {
+      if (!isRegionConnectedWithout(regions, oldReg, r, c, minRegionSize)) {
+        continue;
+      }
+      const orderedNbs = nbs
+        .slice()
+        .sort((g1, g2) => (cur.placedReg[g2] === 1 ? 1 : 0) - (cur.placedReg[g1] === 1 ? 1 : 0));
+
+      for (const newReg of orderedNbs) {
+        regions[r][c] = newReg;
+        checks += 1;
+        const u = findSolutions(regions, 2, 60_000);
+        if (!u.truncated && u.solutions.length === 1) {
+          const nxt = analyzeDeductiveState(regions, targetMaxTier);
+          if (nxt.solvable) return nxt;
+          if (nxt.placedCount >= cur.placedCount) {
+            cur = nxt;
+            improved = true;
+            break;
+          }
+        }
+        regions[r][c] = oldReg;
+        if (checks >= 12) break;
+      }
+      if (improved || checks >= 12) break;
+    }
+
+    if (!improved) break;
+  }
+
+  return analyzeDeductiveState(regions, targetMaxTier);
+}
+
+/**
+ * Generates a guaranteed unique-solution puzzle that is 100% solvable by
+ * pure deduction (without guessing) and calibrated for the requested
  * difficulty level. Every region is 4-connected and color IDs are shuffled.
  */
 export function generatePuzzle(difficulty: Difficulty): Puzzle {
@@ -413,7 +494,7 @@ export function generatePuzzle(difficulty: Difficulty): Puzzle {
   let bestTier = 1;
   let bestScore = -Infinity;
 
-  // Hard ceiling ensures we always return a unique puzzle even on slow CPUs.
+  // Hard ceiling ensures we always return a unique, logically solvable puzzle even on slow CPUs.
   const hardCeilingMs = Math.max(config.budgetMs * 4, 2400);
 
   while (true) {
@@ -422,55 +503,69 @@ export function generatePuzzle(difficulty: Difficulty): Puzzle {
     const isUnique = refineToUnique(regions, sol, config.minRegionSize);
 
     if (isUnique) {
-      // Double-check every region has at least 2 cells.
+      let analysis = repairToLogicallySolvable(
+        regions,
+        sol,
+        config.minRegionSize,
+        config.targetMaxTier
+      );
+
+      const elapsedBeforeFallback = performance.now() - startTime;
+      if (
+        !analysis.solvable &&
+        config.targetMaxTier < 4 &&
+        (difficulty !== 'facil' || elapsedBeforeFallback >= config.budgetMs)
+      ) {
+        analysis = repairToLogicallySolvable(regions, sol, 2, 4);
+      }
+
+      // Recompute region sizes after boundary repair.
       const sizes = getRegionSizes(regions);
       const minSize = Math.min(...sizes);
-      const analysis = analyzeLogicTier(regions);
 
-      const inTierRange =
-        analysis.solvable &&
-        analysis.maxTier >= config.targetMinTier &&
-        analysis.maxTier <= config.targetMaxTier;
+      // Hard gate: never accept unsolvable-without-guessing or 1-cell regions.
+      if (analysis.solvable && minSize >= 2) {
+        const inTierRange =
+          analysis.maxTier >= config.targetMinTier &&
+          analysis.maxTier <= config.targetMaxTier;
 
-      const distFromRange =
-        analysis.maxTier < config.targetMinTier
-          ? config.targetMinTier - analysis.maxTier
-          : analysis.maxTier > config.targetMaxTier
-            ? analysis.maxTier - config.targetMaxTier
-            : 0;
+        const distFromRange =
+          analysis.maxTier < config.targetMinTier
+            ? config.targetMinTier - analysis.maxTier
+            : analysis.maxTier > config.targetMaxTier
+              ? analysis.maxTier - config.targetMaxTier
+              : 0;
 
-      let candidateScore = 100 - distFromRange * 30;
-      if (analysis.solvable) candidateScore += 25;
-      if (minSize >= config.minRegionSize) candidateScore += 15;
-      else if (minSize >= 2) candidateScore += 5;
-      else candidateScore -= 40;
+        let candidateScore = 100 - distFromRange * 35;
+        if (minSize >= config.minRegionSize) candidateScore += 15;
+        else candidateScore += 5;
 
-      // Favor deeper deductive chains for higher levels.
-      if (difficulty === 'extremo' || difficulty === 'dificil') {
-        candidateScore += Math.min(analysis.stepScore, 40) * 0.4;
-      } else if (difficulty === 'facil') {
-        candidateScore -= Math.min(analysis.stepScore, 30) * 0.3;
-      }
+        // Favor deeper deductive chains for higher levels.
+        if (difficulty === 'extremo' || difficulty === 'dificil') {
+          candidateScore += Math.min(analysis.stepScore, 60) * 0.35;
+        } else if (difficulty === 'facil') {
+          candidateScore -= Math.min(analysis.stepScore, 30) * 0.3;
+        }
 
-      if (candidateScore > bestScore && minSize >= 2) {
-        bestScore = candidateScore;
-        bestRegions = cloneRegions(regions);
-        bestSol = sol.slice();
-        bestTier = analysis.maxTier;
-      } else if (bestRegions === null) {
-        bestScore = candidateScore;
-        bestRegions = cloneRegions(regions);
-        bestSol = sol.slice();
-        bestTier = analysis.maxTier;
-      }
+        if (candidateScore > bestScore) {
+          bestScore = candidateScore;
+          bestRegions = cloneRegions(regions);
+          bestSol = sol.slice();
+          bestTier = analysis.maxTier;
+        }
 
-      if (inTierRange && minSize >= config.minRegionSize) {
-        break;
+        if (inTierRange && minSize >= config.minRegionSize) {
+          break;
+        }
       }
     }
 
     const elapsed = performance.now() - startTime;
-    if (bestRegions !== null && elapsed >= config.budgetMs) {
+    if (
+      bestRegions !== null &&
+      elapsed >= config.budgetMs &&
+      (difficulty !== 'facil' || bestTier <= 1)
+    ) {
       break;
     }
     if (elapsed >= hardCeilingMs && bestRegions !== null) {

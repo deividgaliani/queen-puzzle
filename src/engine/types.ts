@@ -24,7 +24,7 @@ export const DIFFICULTY_CONFIGS: Record<Difficulty, DifficultyConfig> = {
     size: 6,
     minRegionSize: 2,
     targetMinTier: 1,
-    targetMaxTier: 2,
+    targetMaxTier: 1,
     budgetMs: 180,
   },
   medio: {
@@ -41,7 +41,7 @@ export const DIFFICULTY_CONFIGS: Record<Difficulty, DifficultyConfig> = {
     label: 'Difícil',
     size: 10,
     minRegionSize: 3,
-    targetMinTier: 2,
+    targetMinTier: 3,
     targetMaxTier: 3,
     budgetMs: 450,
   },
